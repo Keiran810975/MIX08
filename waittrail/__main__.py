@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from .demo import write_demo
 from .engine import Engine
 from .stream import monitor, replay
+from .report import explain
 
 
 def main(argv=None):
@@ -29,7 +30,9 @@ def main(argv=None):
         s.add_argument("--history", type=int, default=128, help="work contexts per channel")
         s.add_argument("--blocks", type=int, default=1024, help="bitmap blocks per channel")
         s.add_argument("--requests", type=int, default=2048, help="requests per queue")
-        s.add_argument("--pretty", action="store_true")
+        fmt = s.add_mutually_exclusive_group()
+        fmt.add_argument("--pretty", action="store_true", help="indent JSON")
+        fmt.add_argument("--text", action="store_true", help="explain alerts in Chinese")
     args = p.parse_args(argv)
     try:
         engine = Engine(args.hang_ms, args.stale_ms, args.settle_ms, args.depth,
@@ -44,9 +47,17 @@ def main(argv=None):
             else:
                 result = replay(args.input, engine)
             for report in result:
-                print(json.dumps(report, ensure_ascii=False, indent=2 if args.pretty else None), flush=True)
+                message = explain(report) if args.text else json.dumps(
+                    report, ensure_ascii=False, indent=2 if args.pretty else None)
+                print(message, flush=True)
             print(json.dumps(dict(counts=dict(engine.count), closed=len(engine.closed),
                                   sources=len(engine.seq))), file=sys.stderr)
+        return 0
+    except BrokenPipeError:
+        # The reader may have intentionally closed the pipe after the first alert.
+        import os
+        with open(os.devnull, "w") as sink:
+            os.dup2(sink.fileno(), sys.stdout.fileno())
         return 0
     except KeyboardInterrupt:
         return 130

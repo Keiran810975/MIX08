@@ -55,8 +55,10 @@ struct WtOutput {
   }
   template <unsigned N>
   void drain(int channel, WtSlot (&slots)[N], uint64_t& last) {
-    // A bounded pass avoids starving heartbeats on a busy channel.
-    for (unsigned n=0;n<N;++n) {
+    // A final drain after the producer stops must account for up to N
+    // overwritten positions AND N intact events. Bound the total work
+    // so a continuously busy channel cannot starve the live slots.
+    for (unsigned n=0;n<2*N;++n) {
       WtEvent e;
       uint64_t seq=wtReadSlot(slots[last%N],last,e);
       if (!seq) break;

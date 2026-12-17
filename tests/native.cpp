@@ -26,6 +26,47 @@ struct Shared {
 static uint64_t roundUp(uint64_t x,uint64_t n){return (x+n-1)/n*n;}
 #include "wt_device.h"
 
+// Exercise the actual proxy recorder, including its transport filters.
+enum { NCCL_PROTO_SIMPLE=2, ncclFuncAllReduce=4, NCCL_ALGO_RING=1 };
+struct ncclProxyState {WtNetPage* wtNet;};
+struct ncclProxyArgs {
+  int protocol,coll,algorithm,sliceSteps;
+  uint64_t opCount;
+};
+struct ncclProxySubArgs {int reg,channelId,peer; uint64_t base;};
+#include "wt_net.h"
+
+static void testNet(WtOutput& out) {
+  static WtNetPage net{};
+  ncclProxyState state{&net};
+  ncclProxyArgs operation{NCCL_PROTO_SIMPLE,ncclFuncAllReduce,NCCL_ALGO_RING,2,23};
+  ncclProxySubArgs request{0,0,1,4};
+  struct {int shared;} resourcesValue{0};
+  auto* proxyState=&state;
+  auto* args=&operation;
+  auto* sub=&request;
+  auto* resources=&resourcesValue;
+  resources->shared=1; WT_NET_PUSH(0,6);
+  resources->shared=0; sub->reg=1; WT_NET_PUSH(0,6);
+  sub->reg=0; args->algorithm=0; WT_NET_PUSH(0,6);
+  args->algorithm=NCCL_ALGO_RING; args->protocol=0; WT_NET_PUSH(0,6);
+  args->protocol=NCCL_PROTO_SIMPLE; state.wtNet=nullptr; WT_NET_PUSH(0,6);
+  state.wtNet=&net;
+  assert(net.written==0);
+  for(unsigned j=0;j<6;j++){
+    sub->peer=j<3?1:3;
+    WT_NET_PUSH(j,6);
+    WtEvent e;
+    assert(wtReadSlot(net.stream[j],0,e)==j+1);
+    assert(e.kind==WT_NET_EVENT && e.x[1]==unsigned(sub->peer));
+    assert(e.x[2]==j && e.x[3]==8 && e.x[4]==10 && e.x[5]==23);
+    assert(e.x[6] && e.x[6]<=wtMonoNs());
+  }
+  uint64_t seq=0;
+  out.drain(-1,net.stream,seq);
+  assert(seq==6);
+}
+
 static void testModel(){
   for(unsigned n: {2u,3u,4u,8u,64u}){
     uint64_t progress[2]={16,32};
@@ -63,8 +104,7 @@ static void testStream(){
   WtOutput out{tmp,0x123,0,4,0};
   uint64_t last=0;
   out.drain(0,ring,last);
-  out.drain(0,ring,last);
-  assert(last==6);
+  assert(last==6); // even when this is the only drain before close
   rewind(tmp);
   char buf[1024];
   assert(fgets(buf,sizeof(buf),tmp) && strstr(buf,"gap"));
@@ -94,6 +134,7 @@ static void testProbe(){
   ncclShmem.comm.wt=WtConfig{&page,&dev,{20000,100000,5,4}};
   WtOutput out{stdout,0x5a,0,4,0};
   uint64_t last=0;
+  testNet(out);
   wtStart(1,2,2);
   clock_ns=1000;
   for(unsigned i=0;i<42;i++){

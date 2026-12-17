@@ -8,6 +8,7 @@ import unittest
 from waittrail.engine import Engine, slow_class
 from waittrail.model import Action, Event, Key, Work
 from waittrail.demo import write_demo
+from waittrail.report import explain
 from waittrail.stream import monitor, read_one, replay
 
 
@@ -244,12 +245,46 @@ class TestIO(unittest.TestCase):
             self.assertFalse(rows[-1]["dependencies"])
             self.assertEqual(len(list(monitor(d, Engine(), until_closed=2, timeout=2))), 5)
 
+    def test_online_alert_precedes_clear_and_close(self):
+        with TemporaryDirectory() as d:
+            src, dest = Path(d)/"source", Path(d)/"run"
+            write_demo(src)
+            dest.mkdir()
+            suffix = {}
+            for file in src.glob("wt-*.ndjson"):
+                rows = file.read_bytes().splitlines(keepends=True)
+                received = [line for line in rows if json.loads(line)["ns"] <= 1205000000]
+                (dest/file.name).write_bytes(b"".join(received))
+                suffix[dest/file.name] = b"".join(rows[len(received):])
+            engine = Engine()
+            reports = monitor(dest, engine, until_closed=2, timeout=3, poll_ms=1)
+            first, second = next(reports), next(reports)
+            self.assertFalse(engine.closed)
+            self.assertEqual({first["category"], second["category"]}, {"hang"})
+            first_r0 = first if first["rank"] == 0 else second
+            self.assertEqual(first_r0["state"], "polling_below_target")
+            message = explain(first_r0)
+            for text in ("R0 SPACE", "head ≥ 10", "R1 SPACE", "请求 23", "未见完成确认"):
+                self.assertIn(text, message)
+            for path, rest in suffix.items():
+                with path.open("ab") as f:
+                    f.write(rest)
+            recovered = list(reports)
+            self.assertEqual(len(recovered), 3)
+            self.assertTrue(all(r["category"] == "slow" for r in recovered))
+            self.assertTrue(any("已写回 head" in explain(r) for r in recovered))
+            self.assertTrue(any("会合后的推进慢" in explain(r) for r in recovered))
+            self.assertEqual(len(engine.closed), 2)
+
     def test_native_records(self):
         if not os.getenv("WT_TEST_RECORDS"):
             self.skipTest("run scripts/test.sh for native probe coverage")
         with Path(os.environ["WT_TEST_RECORDS"]).open() as f:
             self.assertTrue(all(Event.parse(row) for row in f))
         rows = list(replay(os.environ["WT_TEST_RECORDS"], Engine()))
+        proxy = next(r for r in rows if r["category"] == "slow")["dependencies"][0]
+        self.assertEqual((proxy["op"], proxy["range"], proxy["stage"]),
+                         (23, [8, 10], "head_returned"))
         self.assertEqual([e.get("reason") for e in rows if e["category"] == "slow"],
                          ["space_candidate", "after_barrier"])
 
